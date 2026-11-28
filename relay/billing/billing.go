@@ -8,16 +8,15 @@ import (
 	"github.com/songquanpeng/one-api/model"
 )
 
-func ReturnPreConsumedQuota(ctx context.Context, preConsumedQuota int64, tokenId int) {
-	if preConsumedQuota != 0 {
-		go func(ctx context.Context) {
-			// return pre-consumed quota
-			err := model.PostConsumeTokenQuota(tokenId, -preConsumedQuota)
-			if err != nil {
-				logger.Error(ctx, "error return pre-consumed quota: "+err.Error())
-			}
-		}(ctx)
+func ReturnPreConsumedQuota(ctx context.Context, receipt *PreConsumeReceipt) error {
+	if receipt == nil {
+		return nil
 	}
+	if err := receipt.Refund(ctx); err != nil {
+		logger.Error(ctx, "error return pre-consumed quota: "+err.Error())
+		return err
+	}
+	return nil
 }
 
 func PostConsumeQuota(ctx context.Context, tokenId int, quotaDelta int64, totalQuota int64, userId int, channelId int, modelRatio float64, groupRatio float64, modelName string, tokenName string) {

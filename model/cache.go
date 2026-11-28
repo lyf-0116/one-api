@@ -5,16 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/songquanpeng/one-api/common"
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/common/logger"
-	"github.com/songquanpeng/one-api/common/random"
 	"math/rand"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/go-redis/redis/v8"
+	"github.com/songquanpeng/one-api/common"
+	"github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/common/logger"
+	"github.com/songquanpeng/one-api/common/random"
 )
 
 var (
@@ -117,11 +119,67 @@ func CacheUpdateUserQuota(ctx context.Context, id int) error {
 }
 
 func CacheDecreaseUserQuota(id int, quota int64) error {
+	return CacheChangeUserQuota(id, -quota)
+}
+
+func CacheIncreaseUserQuota(id int, quota int64) error {
+	return CacheChangeUserQuota(id, quota)
+}
+
+func CacheChangeUserQuota(id int, delta int64) error {
 	if !common.RedisEnabled {
 		return nil
 	}
-	err := common.RedisDecrease(fmt.Sprintf("user_quota:%d", id), int64(quota))
-	return err
+	if delta == 0 {
+		return nil
+	}
+	return common.RedisDecrease(fmt.Sprintf("user_quota:%d", id), -delta)
+}
+
+var cacheReserveUserQuotaScript = redis.NewScript(`
+local quota = tonumber(redis.call('GET', KEYS[1]))
+if not quota then
+	return -1
+end
+local amount = tonumber(ARGV[1])
+if quota < amount then
+	return 0
+end
+redis.call('DECRBY', KEYS[1], amount)
+return 1
+`)
+
+// CacheReserveUserQuota atomically checks and decreases the cached user quota.
+// It returns false when the cached balance is not sufficient for the reservation.
+func CacheReserveUserQuota(ctx context.Context, id int, quota int64) (bool, error) {
+	if quota <= 0 {
+		return true, nil
+	}
+	if !common.RedisEnabled {
+		// The database reservation is the source of truth when Redis is disabled.
+		return true, nil
+	}
+	key := fmt.Sprintf("user_quota:%d", id)
+	for i := 0; i < 2; i++ {
+		result, err := cacheReserveUserQuotaScript.Run(ctx, common.RDB, []string{key}, quota).Int64()
+		if err != nil {
+			return false, err
+		}
+		switch result {
+		case 1:
+			return true, nil
+		case 0:
+			return false, nil
+		case -1:
+			_, err = fetchAndUpdateUserQuota(ctx, id)
+			if err != nil {
+				return false, err
+			}
+		default:
+			return false, errors.New("unexpected cache reserve result")
+		}
+	}
+	return false, errors.New("user quota cache disappeared during reservation")
 }
 
 func CacheIsUserEnabled(userId int) (bool, error) {

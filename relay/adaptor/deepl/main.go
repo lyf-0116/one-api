@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
+	"github.com/songquanpeng/one-api/common/ctxkey"
 	"github.com/songquanpeng/one-api/common/helper"
 	"github.com/songquanpeng/one-api/relay/adaptor/openai"
 	"github.com/songquanpeng/one-api/relay/constant"
@@ -80,6 +81,9 @@ func StreamHandler(c *gin.Context, resp *http.Response, modelName string) *model
 		return openai.ErrorWrapper(err, "unmarshal_response_body_failed", http.StatusInternalServerError)
 	}
 	fullTextResponse := StreamResponseDeepL2OpenAI(&deeplResponse)
+	if len(fullTextResponse.Choices) != 0 {
+		c.Set(ctxkey.ResponseText, fullTextResponse.Choices[0].Delta.StringContent())
+	}
 	fullTextResponse.Model = modelName
 	fullTextResponse.Id = helper.GetResponseID(c)
 	jsonData, err := json.Marshal(fullTextResponse)

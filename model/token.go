@@ -234,6 +234,45 @@ func PreConsumeTokenQuota(tokenId int, quota int64) (err error) {
 	}
 	quotaTooLow := userQuota >= config.QuotaRemindThreshold && userQuota-quota < config.QuotaRemindThreshold
 	noMoreQuota := userQuota-quota <= 0
+	if !config.BatchUpdateEnabled {
+		err = DB.Transaction(func(tx *gorm.DB) error {
+			if !token.UnlimitedQuota {
+				result := tx.Model(&Token{}).Where("id = ? AND remain_quota >= ?", tokenId, quota).Updates(
+					map[string]interface{}{
+						"remain_quota":  gorm.Expr("remain_quota - ?", quota),
+						"used_quota":    gorm.Expr("used_quota + ?", quota),
+						"accessed_time": helper.GetTimestamp(),
+					},
+				)
+				if result.Error != nil {
+					return result.Error
+				}
+				if result.RowsAffected == 0 {
+					return errors.New("令牌额度不足")
+				}
+			}
+			result := tx.Model(&User{}).Where("id = ? AND quota >= ?", token.UserId, quota).
+				Update("quota", gorm.Expr("quota - ?", quota))
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return errors.New("用户额度不足")
+			}
+			return nil
+		})
+	} else {
+		if !token.UnlimitedQuota {
+			err = DecreaseTokenQuota(tokenId, quota)
+			if err != nil {
+				return err
+			}
+		}
+		err = DecreaseUserQuota(token.UserId, quota)
+	}
+	if err != nil {
+		return err
+	}
 	if quotaTooLow || noMoreQuota {
 		go func() {
 			email, err := GetUserEmail(token.UserId)
@@ -269,14 +308,7 @@ func PreConsumeTokenQuota(tokenId int, quota int64) (err error) {
 			}
 		}()
 	}
-	if !token.UnlimitedQuota {
-		err = DecreaseTokenQuota(tokenId, quota)
-		if err != nil {
-			return err
-		}
-	}
-	err = DecreaseUserQuota(token.UserId, quota)
-	return err
+	return nil
 }
 
 func PostConsumeTokenQuota(tokenId int, quota int64) (err error) {
@@ -284,20 +316,49 @@ func PostConsumeTokenQuota(tokenId int, quota int64) (err error) {
 	if err != nil {
 		return err
 	}
-	if quota > 0 {
-		err = DecreaseUserQuota(token.UserId, quota)
-	} else {
-		err = IncreaseUserQuota(token.UserId, -quota)
+	if quota == 0 {
+		return nil
 	}
-	if !token.UnlimitedQuota {
+	if config.BatchUpdateEnabled {
 		if quota > 0 {
-			err = DecreaseTokenQuota(tokenId, quota)
+			err = DecreaseUserQuota(token.UserId, quota)
 		} else {
-			err = IncreaseTokenQuota(tokenId, -quota)
+			err = IncreaseUserQuota(token.UserId, -quota)
 		}
-		if err != nil {
-			return err
+		if !token.UnlimitedQuota {
+			if quota > 0 {
+				err = DecreaseTokenQuota(tokenId, quota)
+			} else {
+				err = IncreaseTokenQuota(tokenId, -quota)
+			}
 		}
+		return err
 	}
-	return nil
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var result *gorm.DB
+		if quota > 0 {
+			result = tx.Model(&User{}).Where("id = ?", token.UserId).
+				Update("quota", gorm.Expr("quota - ?", quota))
+		} else {
+			result = tx.Model(&User{}).Where("id = ?", token.UserId).
+				Update("quota", gorm.Expr("quota + ?", -quota))
+		}
+		if result.Error != nil {
+			return result.Error
+		}
+		if token.UnlimitedQuota {
+			return nil
+		}
+		updates := map[string]interface{}{
+			"accessed_time": helper.GetTimestamp(),
+		}
+		if quota > 0 {
+			updates["remain_quota"] = gorm.Expr("remain_quota - ?", quota)
+			updates["used_quota"] = gorm.Expr("used_quota + ?", quota)
+		} else {
+			updates["remain_quota"] = gorm.Expr("remain_quota + ?", -quota)
+			updates["used_quota"] = gorm.Expr("used_quota - ?", -quota)
+		}
+		return tx.Model(&Token{}).Where("id = ?", tokenId).Updates(updates).Error
+	})
 }

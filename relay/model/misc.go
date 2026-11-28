@@ -6,7 +6,13 @@ type Usage struct {
 	TotalTokens      int `json:"total_tokens"`
 
 	CompletionTokensDetails *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
+	Source                  string                   `json:"-"`
 }
+
+const (
+	UsageSourceUpstream  = "upstream"
+	UsageSourceEstimated = "estimated"
+)
 
 type CompletionTokensDetails struct {
 	ReasoningTokens          int `json:"reasoning_tokens"`

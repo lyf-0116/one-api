@@ -18,6 +18,7 @@ import (
 	"github.com/songquanpeng/one-api/common/logger"
 	"github.com/songquanpeng/one-api/model"
 	"github.com/songquanpeng/one-api/relay/adaptor/openai"
+	"github.com/songquanpeng/one-api/relay/billing"
 	billingratio "github.com/songquanpeng/one-api/relay/billing/ratio"
 	"github.com/songquanpeng/one-api/relay/channeltype"
 	"github.com/songquanpeng/one-api/relay/controller/validator"
@@ -65,40 +66,87 @@ func getPreConsumedQuota(textRequest *relaymodel.GeneralOpenAIRequest, promptTok
 	return int64(float64(preConsumedTokens) * ratio)
 }
 
-func preConsumeQuota(ctx context.Context, textRequest *relaymodel.GeneralOpenAIRequest, promptTokens int, ratio float64, meta *meta.Meta) (int64, *relaymodel.ErrorWithStatusCode) {
-	preConsumedQuota := getPreConsumedQuota(textRequest, promptTokens, ratio)
-
-	userQuota, err := model.CacheGetUserQuota(ctx, meta.UserId)
+func preConsumeQuotaByAmount(ctx context.Context, userId int, tokenId int, preConsumedQuota int64) (*billing.PreConsumeReceipt, *relaymodel.ErrorWithStatusCode) {
+	userQuota, err := model.CacheGetUserQuota(ctx, userId)
 	if err != nil {
-		return preConsumedQuota, openai.ErrorWrapper(err, "get_user_quota_failed", http.StatusInternalServerError)
+		return nil, openai.ErrorWrapper(err, "get_user_quota_failed", http.StatusInternalServerError)
 	}
 	if userQuota-preConsumedQuota < 0 {
-		return preConsumedQuota, openai.ErrorWrapper(errors.New("user quota is not enough"), "insufficient_user_quota", http.StatusForbidden)
+		return nil, openai.ErrorWrapper(errors.New("user quota is not enough"), "insufficient_user_quota", http.StatusForbidden)
 	}
-	err = model.CacheDecreaseUserQuota(meta.UserId, preConsumedQuota)
-	if err != nil {
-		return preConsumedQuota, openai.ErrorWrapper(err, "decrease_user_quota_failed", http.StatusInternalServerError)
-	}
+	cacheQuota := preConsumedQuota
 	if userQuota > 100*preConsumedQuota {
 		// in this case, we do not pre-consume quota
 		// because the user has enough quota
 		preConsumedQuota = 0
-		logger.Info(ctx, fmt.Sprintf("user %d has enough quota %d, trusted and no need to pre-consume", meta.UserId, userQuota))
+		cacheQuota = 0
+		logger.Info(ctx, fmt.Sprintf("user %d has enough quota %d, trusted and no need to pre-consume", userId, userQuota))
 	}
-	if preConsumedQuota > 0 {
-		err := model.PreConsumeTokenQuota(meta.TokenId, preConsumedQuota)
+	if cacheQuota > 0 {
+		ok, err := model.CacheReserveUserQuota(ctx, userId, cacheQuota)
 		if err != nil {
-			return preConsumedQuota, openai.ErrorWrapper(err, "pre_consume_token_quota_failed", http.StatusForbidden)
+			return nil, openai.ErrorWrapper(err, "decrease_user_quota_failed", http.StatusInternalServerError)
+		}
+		if !ok {
+			return nil, openai.ErrorWrapper(errors.New("user quota is not enough"), "insufficient_user_quota", http.StatusForbidden)
 		}
 	}
-	return preConsumedQuota, nil
+	if preConsumedQuota > 0 {
+		err := model.PreConsumeTokenQuota(tokenId, preConsumedQuota)
+		if err != nil {
+			if cacheErr := model.CacheIncreaseUserQuota(userId, cacheQuota); cacheErr != nil {
+				logger.Error(ctx, "failed to roll back cached pre-consumed quota: "+cacheErr.Error())
+			}
+			return nil, openai.ErrorWrapper(err, "pre_consume_token_quota_failed", http.StatusForbidden)
+		}
+	}
+	return billing.NewPreConsumeReceipt(userId, tokenId, preConsumedQuota, cacheQuota), nil
 }
 
-func postConsumeQuota(ctx context.Context, usage *relaymodel.Usage, meta *meta.Meta, textRequest *relaymodel.GeneralOpenAIRequest, ratio float64, preConsumedQuota int64, modelRatio float64, groupRatio float64, systemPromptReset bool) {
+func preConsumeQuota(ctx context.Context, textRequest *relaymodel.GeneralOpenAIRequest, promptTokens int, ratio float64, meta *meta.Meta) (*billing.PreConsumeReceipt, *relaymodel.ErrorWithStatusCode) {
+	preConsumedQuota := getPreConsumedQuota(textRequest, promptTokens, ratio)
+	return preConsumeQuotaByAmount(ctx, meta.UserId, meta.TokenId, preConsumedQuota)
+}
+
+func estimateUsage(usage *relaymodel.Usage, responseText string, meta *meta.Meta) *relaymodel.Usage {
+	if usage != nil && usage.TotalTokens > 0 {
+		if usage.PromptTokens == 0 {
+			usage.PromptTokens = meta.PromptTokens
+			usage.CompletionTokens = usage.TotalTokens - usage.PromptTokens
+		}
+		if usage.CompletionTokens == 0 && responseText != "" {
+			usage.CompletionTokens = openai.CountTokenText(responseText, meta.ActualModelName)
+			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+			usage.Source = relaymodel.UsageSourceEstimated
+		}
+		if usage.Source == "" {
+			usage.Source = relaymodel.UsageSourceUpstream
+		}
+		return usage
+	}
+	if responseText != "" {
+		estimated := openai.ResponseText2Usage(responseText, meta.ActualModelName, meta.PromptTokens)
+		estimated.Source = relaymodel.UsageSourceEstimated
+		return estimated
+	}
+
 	if usage == nil {
-		logger.Error(ctx, "usage is nil, which is unexpected")
+		usage = &relaymodel.Usage{}
+	}
+	if usage.PromptTokens == 0 {
+		usage.PromptTokens = meta.PromptTokens
+	}
+	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	usage.Source = relaymodel.UsageSourceEstimated
+	return usage
+}
+
+func postConsumeQuota(ctx context.Context, usage *relaymodel.Usage, responseText string, meta *meta.Meta, textRequest *relaymodel.GeneralOpenAIRequest, ratio float64, receipt *billing.PreConsumeReceipt, modelRatio float64, groupRatio float64, systemPromptReset bool) {
+	if receipt == nil {
+		logger.Error(ctx, "pre-consume receipt is nil, which is unexpected")
 		return
 	}
+	usage = estimateUsage(usage, responseText, meta)
 	var quota int64
 	completionRatio := billingratio.GetCompletionRatio(textRequest.Model, meta.ChannelType)
 	promptTokens := usage.PromptTokens
@@ -113,16 +161,15 @@ func postConsumeQuota(ctx context.Context, usage *relaymodel.Usage, meta *meta.M
 		// we cannot just return, because we may have to return the pre-consumed quota
 		quota = 0
 	}
-	quotaDelta := quota - preConsumedQuota
-	err := model.PostConsumeTokenQuota(meta.TokenId, quotaDelta)
+	quotaDelta := quota - receipt.Quota()
+	err := receipt.Settle(ctx, quotaDelta)
 	if err != nil {
-		logger.Error(ctx, "error consuming token remain quota: "+err.Error())
-	}
-	err = model.CacheUpdateUserQuota(ctx, meta.UserId)
-	if err != nil {
-		logger.Error(ctx, "error update user quota cache: "+err.Error())
+		logger.Error(ctx, "error settling consumed quota: "+err.Error())
 	}
 	logContent := fmt.Sprintf("倍率：%.2f × %.2f × %.2f", modelRatio, groupRatio, completionRatio)
+	if usage.Source != relaymodel.UsageSourceUpstream {
+		logContent += fmt.Sprintf("；usage 来源：%s", usage.Source)
+	}
 	model.RecordConsumeLog(ctx, &model.Log{
 		UserId:            meta.UserId,
 		ChannelId:         meta.ChannelId,
@@ -135,6 +182,7 @@ func postConsumeQuota(ctx context.Context, usage *relaymodel.Usage, meta *meta.M
 		IsStream:          meta.IsStream,
 		ElapsedTime:       helper.CalcElapsedTime(meta.StartTime),
 		SystemPromptReset: systemPromptReset,
+		UsageSource:       usage.Source,
 	})
 	model.UpdateUserUsedQuotaAndRequestCount(meta.UserId, quota)
 	model.UpdateChannelUsedQuota(meta.ChannelId, quota)

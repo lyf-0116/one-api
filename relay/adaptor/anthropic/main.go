@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"github.com/songquanpeng/one-api/common/ctxkey"
 	"github.com/songquanpeng/one-api/common/render"
 	"io"
 	"net/http"
@@ -267,6 +268,7 @@ func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusC
 	var usage model.Usage
 	var modelName string
 	var id string
+	var responseText string
 	var lastToolCallChoice openai.ChatCompletionsStreamResponseChoice
 
 	for scanner.Scan() {
@@ -315,6 +317,7 @@ func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusC
 			if len(choice.Delta.ToolCalls) > 0 {
 				lastToolCallChoice = choice
 			}
+			responseText += choice.Delta.StringContent()
 		}
 		err = render.ObjectData(c, response)
 		if err != nil {
@@ -327,6 +330,7 @@ func StreamHandler(c *gin.Context, resp *http.Response) (*model.ErrorWithStatusC
 	}
 
 	render.Done(c)
+	c.Set(ctxkey.ResponseText, responseText)
 
 	err := resp.Body.Close()
 	if err != nil {

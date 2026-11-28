@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/conv"
+	"github.com/songquanpeng/one-api/common/ctxkey"
 	"github.com/songquanpeng/one-api/common/logger"
 	"github.com/songquanpeng/one-api/relay/model"
 	"github.com/songquanpeng/one-api/relay/relaymode"
@@ -87,6 +88,7 @@ func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.E
 	if !doneRendered {
 		render.Done(c)
 	}
+	c.Set(ctxkey.ResponseText, responseText)
 
 	err := resp.Body.Close()
 	if err != nil {
@@ -145,6 +147,7 @@ func Handler(c *gin.Context, resp *http.Response, promptTokens int, modelName st
 			PromptTokens:     promptTokens,
 			CompletionTokens: completionTokens,
 			TotalTokens:      promptTokens + completionTokens,
+			Source:           model.UsageSourceEstimated,
 		}
 	}
 	return nil, &textResponse.Usage
