@@ -3,18 +3,16 @@ package model
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"github.com/songquanpeng/one-api/common"
-	"github.com/songquanpeng/one-api/common/config"
-	"github.com/songquanpeng/one-api/common/logger"
-	"github.com/songquanpeng/one-api/common/random"
-	"math/rand"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/songquanpeng/one-api/common"
+	"github.com/songquanpeng/one-api/common/config"
+	"github.com/songquanpeng/one-api/common/logger"
 )
 
 var (
@@ -178,7 +176,7 @@ func InitChannelCache() {
 		newChannelId2channel[channel.Id] = channel
 	}
 	var abilities []*Ability
-	DB.Find(&abilities)
+	DB.Where("enabled = ?", true).Find(&abilities)
 	groups := make(map[string]bool)
 	for _, ability := range abilities {
 		groups[ability.Group] = true
@@ -187,17 +185,21 @@ func InitChannelCache() {
 	for group := range groups {
 		newGroup2model2channels[group] = make(map[string][]*Channel)
 	}
-	for _, channel := range channels {
-		groups := strings.Split(channel.Group, ",")
-		for _, group := range groups {
-			models := strings.Split(channel.Models, ",")
-			for _, model := range models {
-				if _, ok := newGroup2model2channels[group][model]; !ok {
-					newGroup2model2channels[group][model] = make([]*Channel, 0)
-				}
-				newGroup2model2channels[group][model] = append(newGroup2model2channels[group][model], channel)
-			}
+	for _, ability := range abilities {
+		channel := newChannelId2channel[ability.ChannelId]
+		if channel == nil {
+			continue
 		}
+		model2channels := newGroup2model2channels[ability.Group]
+		if model2channels == nil {
+			continue
+		}
+		if _, ok := model2channels[ability.Model]; !ok {
+			model2channels[ability.Model] = make([]*Channel, 0)
+		}
+		channelCopy := *channel
+		channelCopy.Priority = ability.Priority
+		model2channels[ability.Model] = append(model2channels[ability.Model], &channelCopy)
 	}
 
 	// sort by priority
@@ -224,32 +226,30 @@ func SyncChannelCache(frequency int) {
 	}
 }
 
-func CacheGetRandomSatisfiedChannel(group string, model string, ignoreFirstPriority bool) (*Channel, error) {
+func CacheGetRandomSatisfiedChannel(group string, model string, ignoreFirstPriority bool, excludedChannelIds ...int) (*Channel, error) {
 	if !config.MemoryCacheEnabled {
-		return GetRandomSatisfiedChannel(group, model, ignoreFirstPriority)
+		return GetRandomSatisfiedChannel(group, model, ignoreFirstPriority, excludedChannelIds...)
 	}
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
 	channels := group2model2channels[group][model]
 	if len(channels) == 0 {
-		return nil, errors.New("channel not found")
+		return nil, ErrNoAvailableChannel
 	}
-	endIdx := len(channels)
-	// choose by priority
-	firstChannel := channels[0]
-	if firstChannel.GetPriority() > 0 {
-		for i := range channels {
-			if channels[i].GetPriority() != firstChannel.GetPriority() {
-				endIdx = i
-				break
-			}
-		}
+
+	candidates := make([]channelCandidate, 0, len(channels))
+	channelsById := make(map[int]*Channel, len(channels))
+	for _, channel := range channels {
+		candidates = append(candidates, channelCandidate{
+			ChannelId: channel.Id,
+			Priority:  channel.GetPriority(),
+		})
+		channelsById[channel.Id] = channel
 	}
-	idx := rand.Intn(endIdx)
-	if ignoreFirstPriority {
-		if endIdx < len(channels) { // which means there are more than one priority
-			idx = random.RandRange(endIdx, len(channels))
-		}
+
+	candidate, ok := selectChannelCandidate(candidates, ignoreFirstPriority, excludedChannelIds)
+	if !ok {
+		return nil, ErrNoAvailableChannel
 	}
-	return channels[idx], nil
+	return channelsById[candidate.ChannelId], nil
 }

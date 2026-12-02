@@ -33,6 +33,7 @@ func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.E
 	common.SetEventStreamHeaders(c)
 
 	doneRendered := false
+	committed := false
 	for scanner.Scan() {
 		data := scanner.Text()
 		if len(data) < dataPrefixLength { // ignore blank line or wrong format
@@ -44,6 +45,7 @@ func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.E
 		if strings.HasPrefix(data[dataPrefixLength:], done) {
 			render.StringData(c, data)
 			doneRendered = true
+			committed = true
 			continue
 		}
 		switch relayMode {
@@ -53,13 +55,15 @@ func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.E
 			if err != nil {
 				logger.SysError("error unmarshalling stream response: " + err.Error())
 				render.StringData(c, data) // if error happened, pass the data to client
-				continue                   // just ignore the error
+				committed = true
+				continue // just ignore the error
 			}
 			if len(streamResponse.Choices) == 0 && streamResponse.Usage == nil {
 				// but for empty choice and no usage, we should not pass it to client, this is for azure
 				continue // just ignore empty choice
 			}
 			render.StringData(c, data)
+			committed = true
 			for _, choice := range streamResponse.Choices {
 				responseText += conv.AsString(choice.Delta.Content)
 			}
@@ -68,6 +72,7 @@ func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.E
 			}
 		case relaymode.Completions:
 			render.StringData(c, data)
+			committed = true
 			var streamResponse CompletionsStreamResponse
 			err := json.Unmarshal([]byte(data[dataPrefixLength:]), &streamResponse)
 			if err != nil {
@@ -86,11 +91,14 @@ func StreamHandler(c *gin.Context, resp *http.Response, relayMode int) (*model.E
 
 	if !doneRendered {
 		render.Done(c)
+		committed = true
 	}
 
 	err := resp.Body.Close()
 	if err != nil {
-		return ErrorWrapper(err, "close_response_body_failed", http.StatusInternalServerError), "", nil
+		wrappedErr := ErrorWrapper(err, "close_response_body_failed", http.StatusInternalServerError)
+		wrappedErr.Committed = committed
+		return wrappedErr, responseText, usage
 	}
 
 	return nil, responseText, usage
@@ -129,11 +137,11 @@ func Handler(c *gin.Context, resp *http.Response, promptTokens int, modelName st
 	c.Writer.WriteHeader(resp.StatusCode)
 	_, err = io.Copy(c.Writer, resp.Body)
 	if err != nil {
-		return ErrorWrapper(err, "copy_response_body_failed", http.StatusInternalServerError), nil
+		return ErrorWrapper(err, "copy_response_body_failed", http.StatusInternalServerError).MarkCommitted(), nil
 	}
 	err = resp.Body.Close()
 	if err != nil {
-		return ErrorWrapper(err, "close_response_body_failed", http.StatusInternalServerError), nil
+		return ErrorWrapper(err, "close_response_body_failed", http.StatusInternalServerError).MarkCommitted(), nil
 	}
 
 	if textResponse.Usage.TotalTokens == 0 || (textResponse.Usage.PromptTokens == 0 && textResponse.Usage.CompletionTokens == 0) {

@@ -5,8 +5,6 @@ import (
 	"sort"
 	"strings"
 
-	"gorm.io/gorm"
-
 	"github.com/songquanpeng/one-api/common"
 	"github.com/songquanpeng/one-api/common/utils"
 )
@@ -19,8 +17,7 @@ type Ability struct {
 	Priority  *int64 `json:"priority" gorm:"bigint;default:0;index"`
 }
 
-func GetRandomSatisfiedChannel(group string, model string, ignoreFirstPriority bool) (*Channel, error) {
-	ability := Ability{}
+func GetRandomSatisfiedChannel(group string, model string, ignoreFirstPriority bool, excludedChannelIds ...int) (*Channel, error) {
 	groupCol := "`group`"
 	trueVal := "1"
 	if common.UsingPostgreSQL {
@@ -28,26 +25,36 @@ func GetRandomSatisfiedChannel(group string, model string, ignoreFirstPriority b
 		trueVal = "true"
 	}
 
-	var err error = nil
-	var channelQuery *gorm.DB
-	if ignoreFirstPriority {
-		channelQuery = DB.Where(groupCol+" = ? and model = ? and enabled = "+trueVal, group, model)
-	} else {
-		maxPrioritySubQuery := DB.Model(&Ability{}).Select("MAX(priority)").Where(groupCol+" = ? and model = ? and enabled = "+trueVal, group, model)
-		channelQuery = DB.Where(groupCol+" = ? and model = ? and enabled = "+trueVal+" and priority = (?)", group, model, maxPrioritySubQuery)
-	}
-	if common.UsingSQLite || common.UsingPostgreSQL {
-		err = channelQuery.Order("RANDOM()").First(&ability).Error
-	} else {
-		err = channelQuery.Order("RAND()").First(&ability).Error
-	}
+	var abilities []*Ability
+	err := DB.Where(groupCol+" = ? and model = ? and enabled = "+trueVal, group, model).Find(&abilities).Error
 	if err != nil {
 		return nil, err
 	}
+
+	candidates := make([]channelCandidate, 0, len(abilities))
+	for _, ability := range abilities {
+		candidates = append(candidates, channelCandidate{
+			ChannelId: ability.ChannelId,
+			Priority:  ability.GetPriority(),
+		})
+	}
+
+	candidate, ok := selectChannelCandidate(candidates, ignoreFirstPriority, excludedChannelIds)
+	if !ok {
+		return nil, ErrNoAvailableChannel
+	}
+
 	channel := Channel{}
-	channel.Id = ability.ChannelId
-	err = DB.First(&channel, "id = ?", ability.ChannelId).Error
+	channel.Id = candidate.ChannelId
+	err = DB.First(&channel, "id = ?", candidate.ChannelId).Error
 	return &channel, err
+}
+
+func (ability *Ability) GetPriority() int64 {
+	if ability.Priority == nil {
+		return 0
+	}
+	return *ability.Priority
 }
 
 func (channel *Channel) AddAbilities() error {

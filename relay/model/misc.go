@@ -24,4 +24,13 @@ type Error struct {
 type ErrorWithStatusCode struct {
 	Error
 	StatusCode int `json:"status_code"`
+	// Committed reports whether the adaptor has already written bytes to the
+	// downstream response. A committed failure must not be retried on another
+	// channel because the client has already received part of the response.
+	Committed bool `json:"-"`
+}
+
+func (e *ErrorWithStatusCode) MarkCommitted() *ErrorWithStatusCode {
+	e.Committed = true
+	return e
 }

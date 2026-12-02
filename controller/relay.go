@@ -56,25 +56,34 @@ func Relay(c *gin.Context) {
 		monitor.Emit(channelId, true)
 		return
 	}
-	lastFailedChannelId := channelId
 	channelName := c.GetString(ctxkey.ChannelName)
 	group := c.GetString(ctxkey.Group)
 	originalModel := c.GetString(ctxkey.OriginalModel)
-	go processChannelRelayError(ctx, userId, channelId, channelName, *bizErr)
+	committed := isResponseCommitted(c, bizErr)
+	if committed {
+		logger.Errorf(ctx, "relay error happened after response was committed, won't retry: %s", bizErr.Message)
+	} else {
+		go processChannelRelayError(ctx, userId, channelId, channelName, *bizErr)
+	}
 	requestId := c.GetString(helper.RequestIdKey)
 	retryTimes := config.RetryTimes
-	if !shouldRetry(c, bizErr.StatusCode) {
-		logger.Errorf(ctx, "relay error happen, status code is %d, won't retry in this case", bizErr.StatusCode)
+	if committed || !shouldRetry(c, bizErr) {
+		logger.Errorf(ctx, "relay error happened, status code is %d, won't retry in this case", bizErr.StatusCode)
 		retryTimes = 0
 	}
+	excludedChannelIds := []int{channelId}
+	excludedChannelIdSet := map[int]bool{channelId: true}
 	for i := retryTimes; i > 0; i-- {
-		channel, err := dbmodel.CacheGetRandomSatisfiedChannel(group, originalModel, i != retryTimes)
+		// Exclusions make the selector prefer an untried channel in the current
+		// priority tier and fall through to the next tier only when this tier is
+		// exhausted.
+		channel, err := dbmodel.CacheGetRandomSatisfiedChannel(group, originalModel, false, excludedChannelIds...)
 		if err != nil {
 			logger.Errorf(ctx, "CacheGetRandomSatisfiedChannel failed: %+v", err)
 			break
 		}
 		logger.Infof(ctx, "using channel #%d to retry (remain times %d)", channel.Id, i)
-		if channel.Id == lastFailedChannelId {
+		if excludedChannelIdSet[channel.Id] {
 			continue
 		}
 		middleware.SetupContextForSelectedChannel(c, channel, originalModel)
@@ -85,11 +94,23 @@ func Relay(c *gin.Context) {
 			return
 		}
 		channelId := c.GetInt(ctxkey.ChannelId)
-		lastFailedChannelId = channelId
 		channelName := c.GetString(ctxkey.ChannelName)
+		committed = isResponseCommitted(c, bizErr)
+		if committed {
+			logger.Errorf(ctx, "relay error happened after response was committed, won't retry: %s", bizErr.Message)
+			break
+		}
 		go processChannelRelayError(ctx, userId, channelId, channelName, *bizErr)
+		if !shouldRetry(c, bizErr) {
+			logger.Errorf(ctx, "relay error happened, status code is %d, won't retry in this case", bizErr.StatusCode)
+			break
+		}
+		if !excludedChannelIdSet[channelId] {
+			excludedChannelIdSet[channelId] = true
+			excludedChannelIds = append(excludedChannelIds, channelId)
+		}
 	}
-	if bizErr != nil {
+	if bizErr != nil && !isResponseCommitted(c, bizErr) {
 		if bizErr.StatusCode == http.StatusTooManyRequests {
 			bizErr.Error.Message = "当前分组上游负载已饱和，请稍后再试"
 		}
@@ -102,23 +123,58 @@ func Relay(c *gin.Context) {
 	}
 }
 
-func shouldRetry(c *gin.Context, statusCode int) bool {
+func isResponseCommitted(c *gin.Context, err *model.ErrorWithStatusCode) bool {
+	if err != nil && err.Committed {
+		return true
+	}
+	// Adaptors that do not report the flag still get the same protection when
+	// they have already flushed bytes through gin's response writer.
+	return c.Writer.Written()
+}
+
+func relayErrorFrom(failure interface{}) *model.ErrorWithStatusCode {
+	switch value := failure.(type) {
+	case *model.ErrorWithStatusCode:
+		return value
+	case model.ErrorWithStatusCode:
+		return &value
+	case int:
+		return &model.ErrorWithStatusCode{StatusCode: value}
+	default:
+		return nil
+	}
+}
+
+func shouldRetry(c *gin.Context, failure interface{}) bool {
 	if _, ok := c.Get(ctxkey.SpecificChannelId); ok {
 		return false
 	}
-	if statusCode == http.StatusTooManyRequests {
-		return true
+	bizErr := relayErrorFrom(failure)
+	// A committed response cannot be replayed: another channel would append a
+	// second answer to the same downstream response.
+	if bizErr == nil || isResponseCommitted(c, bizErr) {
+		return false
+	}
+	return isChannelAttributableFailure(bizErr)
+}
+
+// isChannelAttributableFailure separates channel failures from request
+// failures. Request failures (bad payload, unsupported parameters, etc.) will
+// repeat on every channel and must be returned to the caller instead.
+func isChannelAttributableFailure(bizErr *model.ErrorWithStatusCode) bool {
+	statusCode := bizErr.StatusCode
+	if statusCode/100 == 2 {
+		return false
 	}
 	if statusCode/100 == 5 {
 		return true
 	}
-	if statusCode == http.StatusBadRequest {
-		return false
+	switch statusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound,
+		http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return true
 	}
-	if statusCode/100 == 2 {
-		return false
-	}
-	return true
+	return monitor.IsChannelError(&bizErr.Error, statusCode)
 }
 
 func processChannelRelayError(ctx context.Context, userId int, channelId int, channelName string, err model.ErrorWithStatusCode) {

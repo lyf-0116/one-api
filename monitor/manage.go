@@ -12,6 +12,14 @@ func ShouldDisableChannel(err *model.Error, statusCode int) bool {
 	if !config.AutomaticDisableChannelEnabled {
 		return false
 	}
+	return IsChannelError(err, statusCode)
+}
+
+// IsChannelError reports whether the upstream failure should be attributed to
+// the channel itself. Unlike ShouldDisableChannel it is independent of the
+// automatic-disable setting, so retry decisions can use the same classification
+// even when automatic disabling is disabled.
+func IsChannelError(err *model.Error, statusCode int) bool {
 	if err == nil {
 		return false
 	}
